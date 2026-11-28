@@ -219,11 +219,10 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
 
   const encodedHost = encodeURIComponent(normalizedHost);
   const requestHeaders = { 'User-Agent': 'NodeWarden/1.0' };
+  // Local change: only Bitwarden's own icon service is used. The former
+  // favicon.im source sent every vault item's hostname to an unaffiliated
+  // third party, which leaks which sites the user holds accounts on.
   const upstreamSources: IconSource[] = [
-    {
-      url: `https://favicon.im/zh/${encodedHost}?larger=true&throw-error-on-404=true`,
-      headers: requestHeaders,
-    },
     {
       url: `https://icons.bitwarden.net/${encodedHost}/icon.png`,
       rejectImage: {
