@@ -329,7 +329,7 @@ export function normalizeCipherLoginForCompatibility(
   const next = sanitizeEncryptedObject(normalized, {
     username: 1000,
     password: 5000,
-    totp: 1000,
+    totp: 10000,
     uri: 10000,
   });
   if (!next) return null;
@@ -382,6 +382,10 @@ function normalizeCipherLoginUrisForCompatibility(
   return out.length ? out : null;
 }
 
+// EncStrings are ~4/3 the plaintext length plus ~72 chars of framing, so the
+// previous 1000-char cap silently rejected TOTP URIs longer than ~680 chars.
+const LOGIN_TOTP_MAX_ENCRYPTED_LENGTH = 10000;
+
 export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): string | null {
   if (cipher.name != null && !optionalEncStringWithin(cipher.name, 1000)) return 'Cipher name must be an encrypted string up to 1000 characters.';
   if (cipher.notes != null && !optionalEncStringWithin(cipher.notes, 10000)) return 'Cipher notes must be an encrypted string up to 10000 characters.';
@@ -390,7 +394,17 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
   if (login && typeof login === 'object') {
     if (login.username != null && !optionalEncStringWithin(login.username, 1000)) return 'Login username must be an encrypted string up to 1000 characters.';
     if (login.password != null && !optionalEncStringWithin(login.password, 5000)) return 'Login password must be an encrypted string up to 5000 characters.';
-    if (login.totp != null && !optionalEncStringWithin(login.totp, 1000)) return 'Login TOTP must be an encrypted string up to 1000 characters.';
+    if (login.totp != null && login.totp !== '') {
+      // TOTP is a single EncString covering the whole otpauth:// URI, so its
+      // ciphertext must be allowed to exceed the plaintext-oriented caps used
+      // for username/name. Long URIs (e.g. otpauth-migration:// exports that
+      // password managers keep verbatim) otherwise fail to import.
+      const totp = isValidEncString(login.totp) ? String(login.totp).trim() : null;
+      if (!totp) return 'Login TOTP must be an encrypted string.';
+      if (totp.length > LOGIN_TOTP_MAX_ENCRYPTED_LENGTH) {
+        return `Login TOTP must be at most ${LOGIN_TOTP_MAX_ENCRYPTED_LENGTH} characters.`;
+      }
+    }
     if (login.uri != null && !optionalEncStringWithin(login.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
 
     if (Array.isArray(login.uris)) {
