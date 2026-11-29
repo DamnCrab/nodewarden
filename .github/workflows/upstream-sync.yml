@@ -1,12 +1,16 @@
 name: Upstream sync (security-gated)
 
 # 定期检查上游 shuaiplus/NodeWarden 是否有新提交。
-# 顺序：探测更新 -> 供应链守卫 -> 冲突预检（试合并）-> 安全审查 -> 推送。
-# 任何一步不通过都不会改动 main；冲突或审查失败会让本次运行变红。
+# 顺序：探测更新 -> 敏感面守卫 -> 冲突预检 -> 确定性安全审查 -> 推送。
+# 任何一步不通过都不会改动 main。
+#
+# 设计取舍：这里做的是"变更控制"，不是"恶意代码检测"。
+# 扫描器拦不住蓄意后门，所以硬闸只放"确定性、低误报"的规则；
+# 有误报风险的（semgrep、仓库自带审计脚本）只做提示，不阻断。
 
 on:
   schedule:
-    # 每天 03:17 UTC（北京时间 11:17）。改这个时间不会影响已合并的提交。
+    # 每天 03:17 UTC（北京时间 11:17）
     - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
@@ -15,7 +19,7 @@ on:
         type: boolean
         default: false
       allow_sensitive_changes:
-        description: '允许上游改动 .github/workflows 或 wrangler 配置时仍然合并（人工审阅后才打开）'
+        description: '允许上游改动 CI/依赖/构建配置时仍然合并（人工审阅后才打开）'
         type: boolean
         default: false
 
@@ -30,6 +34,18 @@ env:
   UPSTREAM_REPO: shuaiplus/NodeWarden
   UPSTREAM_BRANCH: main
   SYNC_BRANCH: main
+  # 允许出现字面量出站主机（新增未知主机会阻断）
+  EGRESS_ALLOW: |
+    icons.bitwarden.net
+    api.bitwarden.com
+    upgrade.yubico.com
+    api.yubico.com
+    api.pwnedpasswords.com
+    localhost
+    127.0.0.1
+  # 已知但不希望再出现的第三方（只告警，不阻断）
+  EGRESS_WARN: |
+    favicon.im
 
 jobs:
   sync:
@@ -67,57 +83,50 @@ jobs:
             echo "updated=false" >> "$GITHUB_OUTPUT"
           else
             echo "发现上游新提交："
-            git --no-pager log --oneline "origin/$SYNC_BRANCH..upstream/$UPSTREAM_BRANCH" | head -50
+            git --no-pager log --oneline "origin/$SYNC_BRANCH..upstream/$UPSTREAM_BRANCH" | head -50 || true
+            git rev-list --count "origin/$SYNC_BRANCH..upstream/$UPSTREAM_BRANCH" > /tmp/ahead.txt
+            echo "ahead=$(cat /tmp/ahead.txt)" >> "$GITHUB_OUTPUT"
             echo "updated=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # ---------- 2. 供应链守卫 ----------
-      # 上游若改动 CI 定义或部署绑定，等于把新的代码执行/权限授予行为带进本仓库，
-      # 这类改动不允许自动合并，必须人工看过再手动放行。
-      - name: Supply-chain guard (workflows / wrangler config)
+      # ---------- 2. 敏感面守卫 ----------
+      # 两类文件被改动＝本仓库获得了新的"代码执行/部署能力"，不允许无人值守合并：
+      #   a) CI 定义与部署绑定
+      #   b) 任何会在 npm ci / vite build 阶段被执行的配置与脚本（含依赖清单）
+      - name: Guard — CI, deploy bindings, dependency and build surface
         if: steps.detect.outputs.updated == 'true'
-        id: guard
         run: |
           set -euo pipefail
           CHANGED="$(git diff --name-only "origin/$SYNC_BRANCH...upstream/$UPSTREAM_BRANCH")"
-          echo "$CHANGED" > /tmp/changed.txt
 
-          SENSITIVE="$(echo "$CHANGED" | grep -E '^(\.github/workflows/|\.github/actions/|wrangler\.toml$|wrangler\.kv\.toml$)' || true)"
-          WARN_ONLY="$(echo "$CHANGED" | grep -E '^(package\.json$|package-lock\.json$|scripts/)' || true)"
+          CRITICAL="$(printf '%s\n' "$CHANGED" | grep -E \
+            '^(\.github/|wrangler\.toml$|wrangler\.kv\.toml$|package\.json$|package-lock\.json$|pnpm-lock\.yaml$|scripts/|vite\.config\.(ts|js|mjs|cjs)$|webapp/vite\.config\.(ts|js|mjs|cjs)$|webapp/tsconfig\.json$|tsconfig\.json$)' || true)"
 
-          if [ -n "$WARN_ONLY" ]; then
+          if [ -z "$CRITICAL" ]; then
+            echo "未触及 CI/依赖/构建配置。"
+            exit 0
+          fi
+
+          if [ "${{ inputs.allow_sensitive_changes }}" = "true" ]; then
+            echo "::warning::敏感面改动已人工放行"
             {
-              echo "### 提示：上游改动了会参与构建的文件"
-              echo '```'
-              echo "$WARN_ONLY"
-              echo '```'
-              echo "这些文件的内容会被本次合并后的 \`npm ci\` / \`npm run build\` 执行。"
+              echo "### ⚠️ 敏感面改动已人工放行"
+              echo '```'; printf '%s\n' "$CRITICAL"; echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
 
-          if [ -n "$SENSITIVE" ]; then
-            if [ "${{ inputs.allow_sensitive_changes }}" = "true" ]; then
-              echo "::warning::上游改动了敏感配置，但已通过 allow_sensitive_changes 放行"
-              {
-                echo "### ⚠️ 敏感改动已人工放行"
-                echo '```'
-                echo "$SENSITIVE"
-                echo '```'
-              } >> "$GITHUB_STEP_SUMMARY"
-            else
-              {
-                echo "### ❌ 上游改动了 CI / 部署配置，已拒绝自动合并"
-                echo '```'
-                echo "$SENSITIVE"
-                echo '```'
-                echo "请人工审阅上述改动；确认无误后，手动触发本 workflow 并勾选 \`allow_sensitive_changes\`。"
-              } >> "$GITHUB_STEP_SUMMARY"
-              echo "::error::上游改动了 CI 或部署配置，需要人工审阅"
-              exit 1
-            fi
-          fi
+          {
+            echo "### ❌ 上游改动了 CI / 依赖 / 构建配置，已拒绝自动合并"
+            echo '```'; printf '%s\n' "$CRITICAL"; echo '```'
+            echo ""
+            echo "这些文件会在 \`npm ci\` 与 \`npm run build\` 阶段执行代码，且本次运行持有 \`contents: write\`。"
+            echo "请人工审阅上述改动，确认无误后手动触发本 workflow 并勾选 \`allow_sensitive_changes\`。"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::上游改动了 CI/依赖/构建配置，需要人工审阅"
+          exit 1
 
-      # ---------- 3. 冲突预检：在临时分支上试合并 ----------
+      # ---------- 3. 冲突预检 ----------
       - name: Trial merge (conflict detection)
         if: steps.detect.outputs.updated == 'true'
         id: merge
@@ -131,83 +140,187 @@ jobs:
             git merge --abort || true
             {
               echo "### ❌ 与上游存在冲突，已停止（main 未被改动）"
-              echo '```'
-              echo "${CONFLICTS:-（未能取得冲突文件列表）}"
-              echo '```'
-              echo "处理方式：本地执行 \`git fetch upstream && git merge upstream/main\`，解决冲突后推送，"
-              echo "下一轮定时任务会自动恢复正常。"
+              echo '```'; echo "${CONFLICTS:-（未能取得冲突文件列表）}"; echo '```'
+              echo "本地执行 \`git fetch upstream && git merge upstream/main\` 解决后推送即可恢复。"
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::merge conflict with upstream"
             exit 1
           fi
 
-          echo "试合并无冲突，暂存的工作区将用于后续安全审查。"
-          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "试合并无冲突。"
+          git diff --cached --stat | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
 
-      # ---------- 4. 安全审查（对合并后的结果） ----------
-      - name: Security review — secrets / dotenv files
+      # ---------- 4. 确定性安全审查（均针对合并后的结果） ----------
+
+      - name: Scan — hardcoded credentials and dotenv files
         if: steps.detect.outputs.updated == 'true'
         run: |
           set -uo pipefail
-          # 只扫本次引入的新增行与被新增的文件
           git diff --cached -U0 > /tmp/incoming.diff || true
           ADDED="$(grep -E '^\+' /tmp/incoming.diff | grep -vE '^\+\+\+' || true)"
 
           PATTERNS='-----BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{32,}'
-          HITS="$(printf '%s\n' "$ADDED" | grep -aE "$PATTERNS" || true)"
+          # 注意：模式以 "-----BEGIN" 开头，必须用 -- 终止选项解析
+          HITS="$(printf '%s\n' "$ADDED" | grep -aE -- "$PATTERNS" || true)"
           NEW_DOTENV="$(git diff --cached --name-only --diff-filter=A | grep -E '(^|/)\.dev\.vars$|(^|/)\.env($|\.)' || true)"
 
           if [ -n "$HITS" ] || [ -n "$NEW_DOTENV" ]; then
             {
-              echo "### ❌ 安全审查未通过：疑似凭据或环境文件"
-              [ -n "$NEW_DOTENV" ] && { echo "新增的环境文件："; echo '```'; echo "$NEW_DOTENV"; echo '```'; }
-              [ -n "$HITS" ] && { echo "命中的高置信度凭据模式（已截断）："; echo '```'; printf '%s\n' "$HITS" | cut -c1-160 | head -20; echo '```'; }
+              echo "### ❌ 疑似凭据或环境文件"
+              [ -n "$NEW_DOTENV" ] && { echo "新增环境文件："; echo '```'; printf '%s\n' "$NEW_DOTENV"; echo '```'; }
+              [ -n "$HITS" ] && { echo "命中模式（截断）："; echo '```'; printf '%s\n' "$HITS" | cut -c1-160 | head -20; echo '```'; }
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::potential secret committed by upstream"
             exit 1
           fi
-          echo "未发现硬编码凭据或环境文件。"
+          echo "凭据扫描通过。"
 
-      - name: Security review — dependency audit (critical)
+      - name: Scan — outbound network allowlist
+        if: steps.detect.outputs.updated == 'true'
+        run: |
+          set -uo pipefail
+          printf '%s\n' $EGRESS_ALLOW > /tmp/allow.txt
+          printf '%s\n' $EGRESS_WARN  > /tmp/warn.txt
+
+          CODE_FILES="$(git diff --cached --name-only --diff-filter=ACM \
+            | grep -E '^(src|shared|webapp/src)/.*\.(ts|tsx|mjs|cjs|js)$' || true)"
+          if [ -z "$CODE_FILES" ]; then
+            echo "无代码文件变更，跳过出站扫描。"
+            exit 0
+          fi
+
+          # shellcheck disable=SC2086
+          git diff --cached -U0 -- $CODE_FILES \
+            | grep -E '^\+' | grep -vE '^\+\+\+' > /tmp/added.txt || true
+
+          NET='fetch\(|new WebSocket|sendBeacon|XMLHttpRequest'
+          grep -E "$NET" /tmp/added.txt > /tmp/net_lines.txt 2>/dev/null || true
+
+          BAD=""; WARNED=""; DYNAMIC=0
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            HOSTS="$(printf '%s' "$line" | grep -oE '(https?|wss?)://[A-Za-z0-9._-]+' \
+              | sed -E 's#^[a-z]+://##' | sort -u || true)"
+            if [ -z "$HOSTS" ]; then
+              DYNAMIC=$((DYNAMIC + 1))
+              continue
+            fi
+            for h in $HOSTS; do
+              if grep -Fxq "$h" /tmp/allow.txt; then
+                :
+              elif grep -Fxq "$h" /tmp/warn.txt; then
+                WARNED="${WARNED}${h} "
+              else
+                BAD="${BAD}${h} "
+              fi
+            done
+          done < /tmp/net_lines.txt
+
+          if [ -n "$WARNED" ]; then
+            echo "::warning::出站扫描命中已标记的第三方：$WARNED"
+            { echo "### ⚠️ 出站目标中出现已标记第三方"; echo '```'; echo "$WARNED"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$DYNAMIC" -gt 0 ]; then
+            {
+              echo "### ℹ️ 有 $DYNAMIC 处网络调用使用动态地址（无法静态判定），请人工留意"
+              echo '```'
+              grep -E "$NET" /tmp/added.txt | cut -c1-140 | head -15
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ -n "$BAD" ]; then
+            {
+              echo "### ❌ 新增了白名单之外的字面量出站主机"
+              echo '```'; echo "$BAD"; echo '```'
+              echo "若确认是正常需求，把它加进 \`.github/workflows/upstream-sync.yml\` 的 \`EGRESS_ALLOW\`。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::unexpected outbound host in upstream changes: $BAD"
+            exit 1
+          fi
+          echo "出站目标白名单检查通过。"
+
+      - name: Scan — dangerous execution primitives
+        if: steps.detect.outputs.updated == 'true'
+        run: |
+          set -uo pipefail
+          CODE_FILES="$(git diff --cached --name-only --diff-filter=ACM \
+            | grep -E '^(src|shared|webapp/src)/.*\.(ts|tsx|mjs|cjs|js)$' || true)"
+
+          if [ -n "$CODE_FILES" ]; then
+            # shellcheck disable=SC2086
+            git diff --cached -U0 -- $CODE_FILES \
+              | grep -E '^\+' | grep -vE '^\+\+\+' \
+              | grep -nE '\beval\(|new Function\(|require\(["'"'"']child_process|document\.write\(|\bFunction\(['"'"'"`]' \
+              > /tmp/danger.txt 2>/dev/null || true
+          fi
+
+          # 依赖清单里新增安装脚本：会在 npm ci 阶段执行任意命令
+          NEW_HOOKS="$(git diff --cached -- package.json 2>/dev/null \
+            | grep -E '^\+' | grep -E '"(pre|post)?(install|prepare)"\s*:' || true)"
+
+          if [ -s /tmp/danger.txt ] || [ -n "$NEW_HOOKS" ]; then
+            {
+              echo "### ❌ 新增了危险执行原语或安装脚本"
+              [ -s /tmp/danger.txt ] && { echo "动态执行："; echo '```'; cut -c1-160 /tmp/danger.txt | head -20; echo '```'; }
+              [ -n "$NEW_HOOKS" ] && { echo "package.json 安装钩子："; echo '```'; printf '%s\n' "$NEW_HOOKS"; echo '```'; }
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::dangerous execution primitive introduced"
+            exit 1
+          fi
+          echo "执行原语扫描通过。"
+
+      - name: Scan — dependency audit (critical only)
         if: steps.detect.outputs.updated == 'true'
         run: |
           set -uo pipefail
           npm ci --no-audit --no-fund
-          # 只把 critical 当作阻断项，high/medium 记录到摘要里供人工判断，
-          # 避免上游一个 high 级 CVE 就把同步永久卡死。
           npm audit --omit=dev --audit-level=critical --json > /tmp/audit.json || true
           node -e '
-            const fs=require("fs");
-            let a={}; try{a=JSON.parse(fs.readFileSync("/tmp/audit.json","utf8"));}catch{}
-            const m=(a.metadata&&a.metadata.vulnerabilities)||{};
+            const fs = require("fs");
+            let a = {};
+            try { a = JSON.parse(fs.readFileSync("/tmp/audit.json", "utf8")); } catch {}
+            const m = (a.metadata && a.metadata.vulnerabilities) || {};
             console.log(`deps: critical=${m.critical||0} high=${m.high||0} moderate=${m.moderate||0} low=${m.low||0}`);
-            fs.writeFileSync("/tmp/audit-exit.txt", String(m.critical||0));
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+              `\n- 依赖漏洞：critical=${m.critical||0} high=${m.high||0} moderate=${m.moderate||0}\n`);
+            fs.writeFileSync("/tmp/critical.txt", String(m.critical || 0));
           '
-          if [ "$(cat /tmp/audit-exit.txt)" != "0" ]; then
-            echo "::error::生产依赖存在 critical 级漏洞，停止合并"
-            echo "### ❌ 依赖审计发现 critical 漏洞，已停止合并" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$(cat /tmp/critical.txt)" != "0" ]; then
+            echo "::error::production dependencies contain critical vulnerabilities"
+            echo "### ❌ 生产依赖存在 critical 漏洞，已停止合并" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
-      - name: Security review — build the merged tree
+      - name: Scan — build the merged tree
         if: steps.detect.outputs.updated == 'true'
         run: |
           set -uo pipefail
           if ! npm run build; then
-            echo "### ❌ 合并后构建失败，已停止（很可能上游自身有问题）" >> "$GITHUB_STEP_SUMMARY"
+            echo "### ❌ 合并后构建失败，已停止" >> "$GITHUB_STEP_SUMMARY"
             echo "::error::build failed on merged tree"
             exit 1
           fi
-          echo "合并后的代码可以正常构建。"
+          echo "构建通过。"
 
-      - name: Security review — repo's own audit scripts (advisory)
+      - name: Advisory — semgrep (non-blocking)
+        if: steps.detect.outputs.updated == 'true'
+        continue-on-error: true
+        run: |
+          python3 -m pip install --quiet semgrep
+          semgrep scan --config p/default --severity ERROR --error --quiet \
+            --exclude-rule 'javascript.lang.security.audit.detect-non-literal-fs-filename.*' \
+            src shared webapp/src || echo "::warning::semgrep 报告了问题（不阻断，见日志）"
+
+      - name: Advisory — repo's own audit scripts (non-blocking)
         if: steps.detect.outputs.updated == 'true'
         continue-on-error: true
         run: |
           for f in scripts/security-audit-*.mjs; do
             [ -e "$f" ] || continue
             echo "== $f =="
-            npx tsx "$f" || echo "::warning::$f 未通过（仅供参考，不阻断）"
+            npx tsx "$f" || echo "::warning::$f 未通过（仅供参考）"
           done
 
       # ---------- 5. 提交并推送 ----------
@@ -216,7 +329,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            echo "### 🧪 试运行：所有检查通过，但未推送" >> "$GITHUB_STEP_SUMMARY"
+            echo "### 🧪 试运行：全部检查通过，但未推送" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           git commit -m "chore(sync): merge upstream ${{ steps.detect.outputs.upstream }}" \
@@ -229,7 +342,8 @@ jobs:
           {
             echo ""
             echo "---"
-            echo "- 上游 SHA: \`${{ steps.detect.outputs.upstream }}\`"
-            echo "- 是否有更新: \`${{ steps.detect.outputs.updated }}\`"
-            echo "- 结果: \`${{ job.status }}\`"
+            echo "- 上游 SHA：\`${{ steps.detect.outputs.upstream }}\`"
+            echo "- 落后提交数：\`${{ steps.detect.outputs.ahead }}\`"
+            echo "- 是否有更新：\`${{ steps.detect.outputs.updated }}\`"
+            echo "- 结果：\`${{ job.status }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
