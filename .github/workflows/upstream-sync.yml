@@ -1,0 +1,235 @@
+name: Upstream sync (security-gated)
+
+# 定期检查上游 shuaiplus/NodeWarden 是否有新提交。
+# 顺序：探测更新 -> 供应链守卫 -> 冲突预检（试合并）-> 安全审查 -> 推送。
+# 任何一步不通过都不会改动 main；冲突或审查失败会让本次运行变红。
+
+on:
+  schedule:
+    # 每天 03:17 UTC（北京时间 11:17）。改这个时间不会影响已合并的提交。
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只跑到检查为止，不推送（试运行）'
+        type: boolean
+        default: false
+      allow_sensitive_changes:
+        description: '允许上游改动 .github/workflows 或 wrangler 配置时仍然合并（人工审阅后才打开）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: shuaiplus/NodeWarden
+  UPSTREAM_BRANCH: main
+  SYNC_BRANCH: main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork (full history)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.SYNC_BRANCH }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Configure git identity
+        run: |
+          git config user.name "nodewarden-sync-bot"
+          git config user.email "sync-bot@users.noreply.github.com"
+
+      # ---------- 1. 上游是否有新提交 ----------
+      - name: Detect upstream updates
+        id: detect
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          UPSTREAM_SHA="$(git rev-parse "upstream/$UPSTREAM_BRANCH")"
+          echo "upstream=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" "origin/$SYNC_BRANCH"; then
+            echo "没有上游新提交，什么都不做。"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "发现上游新提交："
+            git --no-pager log --oneline "origin/$SYNC_BRANCH..upstream/$UPSTREAM_BRANCH" | head -50
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ---------- 2. 供应链守卫 ----------
+      # 上游若改动 CI 定义或部署绑定，等于把新的代码执行/权限授予行为带进本仓库，
+      # 这类改动不允许自动合并，必须人工看过再手动放行。
+      - name: Supply-chain guard (workflows / wrangler config)
+        if: steps.detect.outputs.updated == 'true'
+        id: guard
+        run: |
+          set -euo pipefail
+          CHANGED="$(git diff --name-only "origin/$SYNC_BRANCH...upstream/$UPSTREAM_BRANCH")"
+          echo "$CHANGED" > /tmp/changed.txt
+
+          SENSITIVE="$(echo "$CHANGED" | grep -E '^(\.github/workflows/|\.github/actions/|wrangler\.toml$|wrangler\.kv\.toml$)' || true)"
+          WARN_ONLY="$(echo "$CHANGED" | grep -E '^(package\.json$|package-lock\.json$|scripts/)' || true)"
+
+          if [ -n "$WARN_ONLY" ]; then
+            {
+              echo "### 提示：上游改动了会参与构建的文件"
+              echo '```'
+              echo "$WARN_ONLY"
+              echo '```'
+              echo "这些文件的内容会被本次合并后的 \`npm ci\` / \`npm run build\` 执行。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ -n "$SENSITIVE" ]; then
+            if [ "${{ inputs.allow_sensitive_changes }}" = "true" ]; then
+              echo "::warning::上游改动了敏感配置，但已通过 allow_sensitive_changes 放行"
+              {
+                echo "### ⚠️ 敏感改动已人工放行"
+                echo '```'
+                echo "$SENSITIVE"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              {
+                echo "### ❌ 上游改动了 CI / 部署配置，已拒绝自动合并"
+                echo '```'
+                echo "$SENSITIVE"
+                echo '```'
+                echo "请人工审阅上述改动；确认无误后，手动触发本 workflow 并勾选 \`allow_sensitive_changes\`。"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::上游改动了 CI 或部署配置，需要人工审阅"
+              exit 1
+            fi
+          fi
+
+      # ---------- 3. 冲突预检：在临时分支上试合并 ----------
+      - name: Trial merge (conflict detection)
+        if: steps.detect.outputs.updated == 'true'
+        id: merge
+        run: |
+          set -uo pipefail
+          BRANCH="sync/upstream-$(git rev-parse --short upstream/$UPSTREAM_BRANCH)"
+          git checkout -b "$BRANCH"
+
+          if ! git merge --no-commit --no-ff "upstream/$UPSTREAM_BRANCH"; then
+            CONFLICTS="$(git diff --name-only --diff-filter=U)"
+            git merge --abort || true
+            {
+              echo "### ❌ 与上游存在冲突，已停止（main 未被改动）"
+              echo '```'
+              echo "${CONFLICTS:-（未能取得冲突文件列表）}"
+              echo '```'
+              echo "处理方式：本地执行 \`git fetch upstream && git merge upstream/main\`，解决冲突后推送，"
+              echo "下一轮定时任务会自动恢复正常。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::merge conflict with upstream"
+            exit 1
+          fi
+
+          echo "试合并无冲突，暂存的工作区将用于后续安全审查。"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      # ---------- 4. 安全审查（对合并后的结果） ----------
+      - name: Security review — secrets / dotenv files
+        if: steps.detect.outputs.updated == 'true'
+        run: |
+          set -uo pipefail
+          # 只扫本次引入的新增行与被新增的文件
+          git diff --cached -U0 > /tmp/incoming.diff || true
+          ADDED="$(grep -E '^\+' /tmp/incoming.diff | grep -vE '^\+\+\+' || true)"
+
+          PATTERNS='-----BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{32,}'
+          HITS="$(printf '%s\n' "$ADDED" | grep -aE "$PATTERNS" || true)"
+          NEW_DOTENV="$(git diff --cached --name-only --diff-filter=A | grep -E '(^|/)\.dev\.vars$|(^|/)\.env($|\.)' || true)"
+
+          if [ -n "$HITS" ] || [ -n "$NEW_DOTENV" ]; then
+            {
+              echo "### ❌ 安全审查未通过：疑似凭据或环境文件"
+              [ -n "$NEW_DOTENV" ] && { echo "新增的环境文件："; echo '```'; echo "$NEW_DOTENV"; echo '```'; }
+              [ -n "$HITS" ] && { echo "命中的高置信度凭据模式（已截断）："; echo '```'; printf '%s\n' "$HITS" | cut -c1-160 | head -20; echo '```'; }
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::potential secret committed by upstream"
+            exit 1
+          fi
+          echo "未发现硬编码凭据或环境文件。"
+
+      - name: Security review — dependency audit (critical)
+        if: steps.detect.outputs.updated == 'true'
+        run: |
+          set -uo pipefail
+          npm ci --no-audit --no-fund
+          # 只把 critical 当作阻断项，high/medium 记录到摘要里供人工判断，
+          # 避免上游一个 high 级 CVE 就把同步永久卡死。
+          npm audit --omit=dev --audit-level=critical --json > /tmp/audit.json || true
+          node -e '
+            const fs=require("fs");
+            let a={}; try{a=JSON.parse(fs.readFileSync("/tmp/audit.json","utf8"));}catch{}
+            const m=(a.metadata&&a.metadata.vulnerabilities)||{};
+            console.log(`deps: critical=${m.critical||0} high=${m.high||0} moderate=${m.moderate||0} low=${m.low||0}`);
+            fs.writeFileSync("/tmp/audit-exit.txt", String(m.critical||0));
+          '
+          if [ "$(cat /tmp/audit-exit.txt)" != "0" ]; then
+            echo "::error::生产依赖存在 critical 级漏洞，停止合并"
+            echo "### ❌ 依赖审计发现 critical 漏洞，已停止合并" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Security review — build the merged tree
+        if: steps.detect.outputs.updated == 'true'
+        run: |
+          set -uo pipefail
+          if ! npm run build; then
+            echo "### ❌ 合并后构建失败，已停止（很可能上游自身有问题）" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::build failed on merged tree"
+            exit 1
+          fi
+          echo "合并后的代码可以正常构建。"
+
+      - name: Security review — repo's own audit scripts (advisory)
+        if: steps.detect.outputs.updated == 'true'
+        continue-on-error: true
+        run: |
+          for f in scripts/security-audit-*.mjs; do
+            [ -e "$f" ] || continue
+            echo "== $f =="
+            npx tsx "$f" || echo "::warning::$f 未通过（仅供参考，不阻断）"
+          done
+
+      # ---------- 5. 提交并推送 ----------
+      - name: Commit merge and push
+        if: steps.detect.outputs.updated == 'true'
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "### 🧪 试运行：所有检查通过，但未推送" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git commit -m "chore(sync): merge upstream ${{ steps.detect.outputs.upstream }}" \
+                     -m "Automated by .github/workflows/upstream-sync.yml"
+          git push origin "HEAD:${SYNC_BRANCH}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo ""
+            echo "---"
+            echo "- 上游 SHA: \`${{ steps.detect.outputs.upstream }}\`"
+            echo "- 是否有更新: \`${{ steps.detect.outputs.updated }}\`"
+            echo "- 结果: \`${{ job.status }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
